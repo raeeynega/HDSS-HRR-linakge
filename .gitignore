@@ -1,0 +1,39 @@
+# .gitignore
+# Virtual Environment
+venv/
+env/
+ENV/
+
+# Python
+__pycache__/
+*.py[cod]
+*.so
+.Python
+
+# Database
+*.db
+*.sqlite
+*.sqlite3
+
+# Data files
+data/uploads/*
+data/master/*
+data/exports/*
+!data/uploads/.gitkeep
+!data/master/.gitkeep
+!data/exports/.gitkeep
+
+# Environment variables
+.env
+
+# IDE
+.vscode/
+.idea/
+
+# Logs
+logs/
+*.log
+
+# OS
+.DS_Store
+Thumbs.db
