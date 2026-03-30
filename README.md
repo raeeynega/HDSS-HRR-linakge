@@ -32,7 +32,7 @@
 
 ```bash
 # Clone the repository
-git clone https://github.com/yourusername/hdss-hhr-linkage-system.git
+git clone https://github.com/raeeynega/hdss-hhr-linkage-system.git
 cd hdss-hhr-linkage-system
 
 # Create virtual environment
