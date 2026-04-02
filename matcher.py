@@ -1,4 +1,3 @@
-# matcher.py - OPTIMIZED (Same functionality, 15-20x faster)
 import pandas as pd
 import numpy as np
 from rapidfuzz import fuzz
@@ -203,7 +202,22 @@ class RecordMatcher:
             for token in tokens:
                 if token:
                     self.index_by_name_tokens[token].append(record)
-    
+            # NEW: Location indexes for fast blocking
+        self.index_by_kebele = defaultdict(list)
+        self.index_by_cluster = defaultdict(list)
+        self.index_by_site = defaultdict(list)
+        
+        for idx, row in self.master_df.iterrows():
+            kebele = self._clean_for_index(str(row.get('kebele', ''))).upper()
+            cluster = self._clean_for_index(str(row.get('clusterid', ''))).upper()
+            site = self._clean_for_index(str(row.get('site', ''))).upper()
+            
+            if kebele:
+                self.index_by_kebele[kebele].append(idx)
+            if cluster:
+                self.index_by_cluster[cluster].append(idx)
+            if site:
+                self.index_by_site[site].append(idx)
     def _precompute_all_phonetics(self):
         """Pre-compute all phonetic codes once"""
         self._metaphone_cache = {}
@@ -267,15 +281,14 @@ class RecordMatcher:
     def _preprocess_data(self):
         """Clean and prepare all text fields"""
         text_fields = ['first_name', 'middle_name', 'last_name', 
-                      'father_first', 'father_middle', 'father_last',
-                      'kebele', 'cluster']
+                    'father_first', 'father_middle', 'father_last',
+                    'Kebele', 'clusterid', 'site', 'cluster']  # Add all location fields
         
         for field in text_fields:
             if field in self.master_df.columns:
                 self.master_df[field] = self.master_df[field].fillna('').astype(str)
                 self.master_df[field] = self.master_df[field].str.upper().str.strip()
                 self.master_df[field] = self.master_df[field].apply(self._clean)
-    
     def _clean(self, text):
         """Clean individual text - handles floats, None, etc."""
         # Handle None
@@ -390,10 +403,169 @@ class RecordMatcher:
             best = 0.8
         
         return best, is_phonetic_match, is_variation
+    def _handle_site_name_patterns(self, patient_data, candidate_data, site):
+        """
+        Handle special name patterns for Harar and Kersa sites
+        Returns adjusted similarity score
+        """
+        if not site or site.upper() not in ['HARAR', 'KERSA', 'HARER']:
+            return None
+        
+        patient_first = patient_data.get('first_name', '').upper()
+        patient_middle = patient_data.get('middle_name', '').upper()
+        patient_last = patient_data.get('last_name', '').upper()
+        
+        candidate_first = candidate_data.get('first_name', '').upper()
+        candidate_middle = candidate_data.get('middle_name', '').upper()
+        candidate_last = candidate_data.get('last_name', '').upper()
+        
+        adjustments = []
+        
+        # ========== SCENARIO 1: Missing Last Name Only ==========
+        # Pattern: Patient has first + middle, no last
+        # Candidate has first + middle, no last
+        if (patient_first and patient_middle and not patient_last and
+            candidate_first and candidate_middle and not candidate_last):
+            
+            # Compare first + middle as full name
+            patient_full = f"{patient_first} {patient_middle}"
+            candidate_full = f"{candidate_first} {candidate_middle}"
+            
+            sim = self._name_similarity(patient_full, candidate_full)
+            adjustments.append({
+                'type': 'missing_last_name',
+                'boost': sim * 15,
+                'description': f"Both missing last name, comparing first+middle: {sim:.0%}"
+            })
+        
+        # ========== SCENARIO 2: Missing Middle Name (Last name is actually middle) ==========
+        # Pattern: Patient has first + last (but last is actually middle name)
+        # Candidate has first + middle + last
+        elif (patient_first and patient_last and not patient_middle and
+            candidate_first and candidate_middle and candidate_last):
+            
+            # Compare patient last with candidate middle (true middle)
+            sim_middle = self._name_similarity(patient_last, candidate_middle)
+            # Compare patient last with candidate last (if nothing else)
+            sim_last = self._name_similarity(patient_last, candidate_last)
+            
+            best_sim = max(sim_middle, sim_last)
+            adjustments.append({
+                'type': 'missing_middle_name',
+                'boost': best_sim * 20,
+                'description': f"Patient missing middle, comparing with candidate middle: {best_sim:.0%}"
+            })
+        
+        # ========== SCENARIO 3: Swapped Middle and Last Name ==========
+        # Pattern: Patient has middle + last swapped compared to candidate
+        elif (patient_first and patient_middle and patient_last and
+            candidate_first and candidate_middle and candidate_last):
+            
+            # Check if middle and last are swapped
+            # Compare patient middle with candidate last
+            mid_vs_last = self._name_similarity(patient_middle, candidate_last)
+            # Compare patient last with candidate middle
+            last_vs_mid = self._name_similarity(patient_last, candidate_middle)
+            
+            if mid_vs_last > 0.7 or last_vs_mid > 0.7:
+                # Names are swapped!
+                swap_score = (mid_vs_last + last_vs_mid) / 2
+                adjustments.append({
+                    'type': 'swapped_names',
+                    'boost': swap_score * 25,
+                    'description': f"Middle and last name swapped! Match score: {swap_score:.0%}"
+                })
+        
+        return adjustments
+
+
+    def _calculate_fs_score(self, patient, candidate):
+        """
+        Enhanced score calculation with site-specific name pattern handling
+        """
+        score = 0
+        match_details = []
+        breakdown = {}
+        
+        # Get site from candidate (assuming 'site' column exists)
+        candidate_site = candidate.get('row', {}).get('site', '') if isinstance(candidate, dict) else candidate.get('site', '')
+        
+        # Clean data
+        patient_first = self._clean(patient.get('first_name', '')).upper()
+        patient_last = self._clean(patient.get('last_name', '')).upper()
+        patient_middle = self._clean(patient.get('middle_name', '')).upper()
+        
+        candidate_first = self._clean(candidate.get('row', {}).get('first_name', '')).upper()
+        candidate_last = self._clean(candidate.get('row', {}).get('last_name', '')).upper()
+        candidate_middle = self._clean(candidate.get('row', {}).get('middle_name', '')).upper()
+        
+        # ========== SITE-SPECIFIC NAME PATTERN HANDLING ==========
+        site_adjustments = self._handle_site_name_patterns(patient, candidate, candidate_site)
+        
+        if site_adjustments:
+            for adj in site_adjustments:
+                score += adj['boost']
+                match_details.append(f"📍 {adj['description']}")
+                print(f"      📍 Site pattern ({adj['type']}): +{adj['boost']:.1f} pts")
+        
+        # ========== REGULAR NAME MATCHING ==========
+        # First name
+        if patient_first and candidate_first:
+            sim = self._advanced_name_similarity(patient_first, candidate_first)[0]
+            if sim > 0.6:
+                points = self.weights['first_name'] * sim
+                score += points
+                match_details.append(f"First: {sim:.0%}")
+                breakdown['first_name'] = {'similarity': sim, 'points': points}
+        
+        # Last name - but with special handling for swapped names
+        if patient_last and candidate_last:
+            sim = self._advanced_name_similarity(patient_last, candidate_last)[0]
+            if sim > 0.6:
+                points = self.weights['last_name'] * sim
+                score += points
+                match_details.append(f"Last: {sim:.0%}")
+                breakdown['last_name'] = {'similarity': sim, 'points': points}
+        
+        # Middle name
+        if patient_middle and candidate_middle:
+            sim = self._advanced_name_similarity(patient_middle, candidate_middle)[0]
+            if sim > 0.5:
+                points = self.weights.get('middle_name', 15) * sim
+                score += points
+                match_details.append(f"Middle: {sim:.0%}")
+                breakdown['middle_name'] = {'similarity': sim, 'points': points}
+        
+        # ========== SPECIAL: If site is Harar/Kersa, try alternative name combinations ==========
+        if candidate_site and candidate_site.upper() in ['HARAR', 'KERSA', 'HARER']:
+            
+            # Try matching patient name with candidate's alternative order
+            # If patient has no middle name, try matching with candidate's middle + last
+            if not patient_middle and candidate_middle and candidate_last:
+                alt_sim = self._advanced_name_similarity(patient_last, f"{candidate_middle} {candidate_last}")[0]
+                if alt_sim > 0.7:
+                    bonus = 10 * alt_sim
+                    score += bonus
+                    match_details.append(f"Alt name match: +{bonus:.0f}")
+            
+            # Try matching patient's full name with candidate's full name (considering swaps)
+            patient_full = f"{patient_first} {patient_middle} {patient_last}".strip()
+            candidate_full = f"{candidate_first} {candidate_middle} {candidate_last}".strip()
+            
+            if patient_full and candidate_full:
+                full_sim = self._advanced_name_similarity(patient_full, candidate_full)[0]
+                if full_sim > 0.7:
+                    bonus = 12 * full_sim
+                    score += bonus
+                    match_details.append(f"Full name: +{bonus:.0f}")
+        
+        # ... rest of your existing code (father's names, kebele, GPS, etc.) ...
+        
+        return score, match_details, breakdown
     
     def _get_comprehensive_candidates(self, patient_data, max_candidates=500):
         """
-        Comprehensive candidate selection - ensures we never miss a true match
+        Comprehensive candidate selection with site-specific handling
         """
         patient_first = self._clean_for_index(patient_data.get('first_name', '')).upper()
         patient_last = self._clean_for_index(patient_data.get('last_name', '')).upper()
@@ -401,7 +573,116 @@ class RecordMatcher:
         patient_father_first = self._clean_for_index(patient_data.get('father_first', '')).upper()
         patient_father_last = self._clean_for_index(patient_data.get('father_last', '')).upper()
         
+        # Get location fields from patient data
+        patient_kebele = self._clean_for_index(patient_data.get('kebele', '')).upper()
+        patient_clusterid = self._clean_for_index(patient_data.get('clusterid', '')).upper()
+        patient_site = self._clean_for_index(patient_data.get('site', '')).upper()
+        
         candidates = {}
+        location_conditions = []
+        
+        # ========== SITE-SPECIFIC MODE ==========
+        site_specific_mode = patient_site in ['HARAR', 'KERSA', 'HARER']
+        if site_specific_mode:
+            print(f"   📍 Site-specific mode enabled for: {patient_site}")
+        
+        # ========== COMBINED GEOGRAPHIC BLOCKING ==========
+        if patient_kebele:
+            location_conditions.append(f"Kebele = '{patient_kebele}'")
+        if patient_clusterid:
+            location_conditions.append(f"ClusterID = '{patient_clusterid}'")
+        if patient_site:
+            location_conditions.append(f"Site = '{patient_site}'")
+        
+        # If ANY location fields are provided, block by ALL of them (AND condition)
+        if location_conditions:
+            print(f"   📍 Blocking by: {', '.join(location_conditions)}")
+            
+            for idx, row in self.master_df.iterrows():
+                match = True
+                
+                # Check each location condition (ALL must match) - CASE-INSENSITIVE
+                if patient_kebele:
+                    row_kebele = ''
+                    if 'Kebele' in row:
+                        row_kebele = self._clean_for_index(str(row['Kebele'])).upper()
+                    elif 'kebele' in row:
+                        row_kebele = self._clean_for_index(str(row['kebele'])).upper()
+                    
+                    if row_kebele != patient_kebele and patient_kebele not in row_kebele and row_kebele not in patient_kebele:
+                        match = False
+                
+                if match and patient_clusterid:
+                    row_clusterid = str(row.get('clusterid', '')).upper()
+                    if row_clusterid != patient_clusterid and patient_clusterid not in row_clusterid and row_clusterid not in patient_clusterid:
+                        match = False
+                
+                if match and patient_site:
+                    row_site = self._clean_for_index(str(row.get('site', ''))).upper()
+                    if row_site != patient_site and patient_site not in row_site and row_site not in patient_site:
+                        match = False
+                
+                if match:
+                    if idx < len(self.processed_records):
+                        candidates[idx] = self.processed_records[idx]
+            
+            print(f"   📍 Location-blocked candidates: {len(candidates)}")
+            
+            # If we found candidates with combined location blocking, use them
+            if candidates:
+                candidate_list = list(candidates.values())
+                # Sort by priority within location block
+                def priority_score(record):
+                    score = 0
+                    if patient_first and record['first'] == patient_first:
+                        score += 100
+                    if patient_last and record['last'] == patient_last:
+                        score += 100
+                    if patient_middle and record['middle'] == patient_middle:
+                        score += 80
+                    return -score
+                candidate_list.sort(key=priority_score)
+                print(f"   📍 Using location-blocked candidates: {len(candidate_list)}")
+                return candidate_list[:max_candidates]
+            else:
+                print(f"   ⚠️ No exact matches found with combined location, trying broader location search...")
+                
+                # BROADER SEARCH: Try matching at least ONE location field
+                broader_candidates = {}
+                for idx, row in self.master_df.iterrows():
+                    match_count = 0
+                    
+                    if patient_kebele:
+                        row_kebele = ''
+                        if 'Kebele' in row:
+                            row_kebele = self._clean_for_index(str(row['Kebele'])).upper()
+                        elif 'kebele' in row:
+                            row_kebele = self._clean_for_index(str(row['kebele'])).upper()
+                        if row_kebele == patient_kebele or patient_kebele in row_kebele or row_kebele in patient_kebele:
+                            match_count += 1
+                    
+                    if patient_clusterid:
+                        row_clusterid = str(row.get('clusterid', '')).upper()
+                        if row_clusterid == patient_clusterid or patient_clusterid in row_clusterid or row_clusterid in patient_clusterid:
+                            match_count += 1
+                    
+                    if patient_site:
+                        row_site = self._clean_for_index(str(row.get('site', ''))).upper()
+                        if row_site == patient_site or patient_site in row_site or row_site in patient_site:
+                            match_count += 1
+                    
+                    required_matches = min(len(location_conditions), 2)
+                    if match_count >= required_matches:
+                        if idx < len(self.processed_records):
+                            broader_candidates[idx] = self.processed_records[idx]
+                
+                if broader_candidates:
+                    print(f"   📍 Broader location search found: {len(broader_candidates)} candidates")
+                    candidate_list = list(broader_candidates.values())
+                    return candidate_list[:max_candidates]
+        
+        # ========== FALLBACK: NAME-BASED SEARCH ==========
+        print(f"   ⚠️ No candidates from location blocking, falling back to name-based search...")
         
         # Strategy 1: Exact first name match
         if patient_first:
@@ -509,7 +790,6 @@ class RecordMatcher:
         candidate_list.sort(key=priority_score)
         
         return candidate_list[:max_candidates]
-    
     def _calculate_fs_score(self, patient, candidate):
         """
         Enhanced score calculation with powerful AI and phonetic matching
@@ -745,7 +1025,7 @@ class RecordMatcher:
 
     def find_candidates(self, patient_data):
         """
-        Find top 5 matches with detailed breakdown
+        Find top 5 matches - FIRST apply location blocking, THEN name matching
         """
         print(f"\n🔍 Searching for: {patient_data.get('first_name')} {patient_data.get('last_name')}")
         start_time = time.time()
@@ -755,34 +1035,95 @@ class RecordMatcher:
             if isinstance(patient_data[key], str):
                 patient_data[key] = self._clean(patient_data[key])
         
-        # STEP 1: Comprehensive candidate selection
-        candidates = self._get_comprehensive_candidates(patient_data, max_candidates=200)
+        # ========== STEP 1: LOCATION BLOCKING (Filter the dataset) ==========
+        filtered_df = self.master_df.copy()
+        location_filters_applied = []
         
-        print(f"   📊 Candidate pool size: {len(candidates)} (reduced from {len(self.master_df)})")
+        # Get location fields
+        patient_kebele = self._clean_for_index(patient_data.get('kebele', '')).upper()
+        patient_clusterid = self._clean_for_index(patient_data.get('clusterid', '')).upper()
+        patient_site = self._clean_for_index(patient_data.get('site', '')).upper()
         
-        # If no candidates, return empty list
-        if not candidates:
-            print("   ⚠️ No candidates found")
-            return []
+        # Apply location filters
+        if patient_kebele:
+            # Filter by Kebele (try both column names)
+            kebele_matches = []
+            for idx, row in filtered_df.iterrows():
+                row_kebele = ''
+                if 'Kebele' in row:
+                    row_kebele = self._clean_for_index(str(row['Kebele'])).upper()
+                elif 'kebele' in row:
+                    row_kebele = self._clean_for_index(str(row['kebele'])).upper()
+                if row_kebele == patient_kebele or patient_kebele in row_kebele or row_kebele in patient_kebele:
+                    kebele_matches.append(idx)
+            if kebele_matches:
+                filtered_df = filtered_df.loc[kebele_matches]
+                location_filters_applied.append(f"Kebele='{patient_kebele}'")
+                print(f"   📍 After Kebele filter: {len(filtered_df)} records")
         
-        # STEP 2: Score all candidates
-        scoring_start = time.time()
-        scored_results = self._parallel_scoring(candidates, patient_data)
-        print(f"   ⚡ Scoring completed in {(time.time() - scoring_start)*1000:.1f} ms")
+        if patient_clusterid and len(filtered_df) > 0:
+            # Filter by clusterid
+            cluster_matches = []
+            for idx, row in filtered_df.iterrows():
+                row_clusterid = str(row.get('clusterid', '')).upper()
+                if row_clusterid == patient_clusterid or patient_clusterid in row_clusterid or row_clusterid in patient_clusterid:
+                    cluster_matches.append(idx)
+            if cluster_matches:
+                filtered_df = filtered_df.loc[cluster_matches]
+                location_filters_applied.append(f"ClusterID='{patient_clusterid}'")
+                print(f"   📍 After Cluster filter: {len(filtered_df)} records")
         
-        # Process results safely
-        results = []
-        for result in scored_results:
-            # Unpack result safely
-            if isinstance(result, tuple) and len(result) >= 4:
-                candidate, fs_score, match_details, breakdown = result
-            else:
-                print(f"   ⚠️ Unexpected result format: {type(result)}")
+        if patient_site and len(filtered_df) > 0:
+            # Filter by site
+            site_matches = []
+            for idx, row in filtered_df.iterrows():
+                row_site = self._clean_for_index(str(row.get('site', ''))).upper()
+                if row_site == patient_site or patient_site in row_site or row_site in patient_site:
+                    site_matches.append(idx)
+            if site_matches:
+                filtered_df = filtered_df.loc[site_matches]
+                location_filters_applied.append(f"Site='{patient_site}'")
+                print(f"   📍 After Site filter: {len(filtered_df)} records")
+        
+        # If location filters were applied, use filtered dataframe for matching
+        if location_filters_applied:
+            print(f"   📍 Location filters applied: {', '.join(location_filters_applied)}")
+            print(f"   📍 Filtered dataset size: {len(filtered_df)} records (from {len(self.master_df)})")
+            
+            if len(filtered_df) == 0:
+                print(f"   ⚠️ No records match the location filters. Try broader location or remove filters.")
+                # Fall back to full dataset with warning
+                filtered_df = self.master_df
+                print(f"   📍 Falling back to full dataset: {len(filtered_df)} records")
+        else:
+            print(f"   📍 No location filters applied, using full dataset: {len(filtered_df)} records")
+        
+        # ========== STEP 2: CANDIDATE SELECTION from filtered data ==========
+        # Create a temporary matcher with filtered data
+        temp_processed_records = []
+        for idx, row in filtered_df.iterrows():
+            first = self._clean_for_index(str(row.get('first_name', ''))).upper()
+            last = self._clean_for_index(str(row.get('last_name', ''))).upper()
+            middle = self._clean_for_index(str(row.get('middle_name', ''))).upper()
+            
+            if not first and not last:
                 continue
             
-            if candidate is None:
-                print(f"   ⚠️ Candidate is None, skipping")
-                continue
+            temp_processed_records.append({
+                'idx': idx,
+                'row': row,
+                'first': first,
+                'last': last,
+                'middle': middle
+            })
+        
+        # Score the filtered candidates
+        print(f"   🔄 Scoring {len(temp_processed_records)} filtered candidates...")
+        scoring_start = time.time()
+        
+        results = []
+        for candidate in temp_processed_records:
+            fs_score, match_details, breakdown = self._calculate_fs_score(patient_data, candidate)
             
             final_score = fs_score
             ai_verified = None
@@ -791,59 +1132,39 @@ class RecordMatcher:
             
             # AI enhancement for borderline cases
             if self.use_ai and hasattr(self, 'ai') and 30 <= fs_score <= 85:
-                # Safely get record data
-                row_data = candidate.get('row', None) if isinstance(candidate, dict) else None
+                patient_record = {
+                    'first_name': patient_data.get('first_name', ''),
+                    'last_name': patient_data.get('last_name', ''),
+                    'middle_name': patient_data.get('middle_name', ''),
+                    'father_first': patient_data.get('father_first', ''),
+                    'father_last': patient_data.get('father_last', '')
+                }
                 
-                if row_data is not None:
-                    patient_record = {
-                        'first_name': patient_data.get('first_name', ''),
-                        'last_name': patient_data.get('last_name', ''),
-                        'middle_name': patient_data.get('middle_name', ''),
-                        'father_first': patient_data.get('father_first', ''),
-                        'father_last': patient_data.get('father_last', '')
-                    }
+                candidate_record = {
+                    'first_name': candidate['row'].get('first_name', ''),
+                    'last_name': candidate['row'].get('last_name', ''),
+                    'middle_name': candidate['row'].get('middle_name', ''),
+                    'father_first': candidate['row'].get('father_first', ''),
+                    'father_last': candidate['row'].get('father_last', '')
+                }
+                
+                try:
+                    verified, confidence, details = self.ai.verify_match(patient_record, candidate_record)
+                    ai_verified = verified
+                    ai_confidence = confidence
+                    ai_details = details
                     
-                    candidate_record = {
-                        'first_name': row_data.get('first_name', '') if hasattr(row_data, 'get') else '',
-                        'last_name': row_data.get('last_name', '') if hasattr(row_data, 'get') else '',
-                        'middle_name': row_data.get('middle_name', '') if hasattr(row_data, 'get') else '',
-                        'father_first': row_data.get('father_first', '') if hasattr(row_data, 'get') else '',
-                        'father_last': row_data.get('father_last', '') if hasattr(row_data, 'get') else ''
-                    }
-                    
-                    try:
-                        verified, confidence, details = self.ai.verify_match(patient_record, candidate_record)
-                        ai_verified = verified
-                        ai_confidence = confidence
-                        ai_details = details
-                        
-                        if verified is True:
-                            final_score = min(100, fs_score + 15)
-                            match_details.append(f"🤖 AI confirmed (+15)")
-                        elif verified is False:
-                            final_score = max(0, fs_score - 15)
-                            match_details.append(f"🤖 AI rejected (-15)")
-                    except Exception as e:
-                        print(f"   ⚠️ AI verification error: {e}")
-            
-            # Safely convert row to dict
-            record_dict = {}
-            row_obj = candidate.get('row', None) if isinstance(candidate, dict) else None
-            
-            if row_obj is not None:
-                if hasattr(row_obj, 'to_dict'):
-                    record_dict = row_obj.to_dict()
-                elif isinstance(row_obj, dict):
-                    record_dict = row_obj
-                else:
-                    # Try to convert to dict if possible
-                    try:
-                        record_dict = dict(row_obj)
-                    except:
-                        record_dict = {}
+                    if verified is True:
+                        final_score = min(100, fs_score + 15)
+                        match_details.append(f"🤖 AI confirmed (+15)")
+                    elif verified is False:
+                        final_score = max(0, fs_score - 15)
+                        match_details.append(f"🤖 AI rejected (-15)")
+                except Exception as e:
+                    print(f"      AI error: {e}")
             
             results.append({
-                'record': record_dict,
+                'record': candidate['row'].to_dict(),
                 'score': round(final_score, 2),
                 'fs_score': round(fs_score, 2),
                 'match_details': match_details,
@@ -861,12 +1182,12 @@ class RecordMatcher:
         for i, r in enumerate(top_5):
             r['rank'] = i + 1
             print(f"\n  #{i+1}: Score {r['score']} (FS: {r['fs_score']})")
-            for detail in r['match_details'][:5]:
+            for detail in r['match_details'][:3]:
                 print(f"      • {detail}")
             if r.get('ai_verified') is True:
                 print(f"      ✓ AI Verified ({r['ai_confidence']:.0%} confidence)")
         
-        total_time = time.time() - start_time
-        print(f"   ⚡ TOTAL search time: {total_time:.2f} seconds")
+        elapsed = time.time() - start_time
+        print(f"   ⚡ TOTAL search time: {elapsed:.2f} seconds")
         
         return top_5
